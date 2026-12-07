@@ -14,7 +14,6 @@ STATE_FILE = "processed_posts.json"
 LOCK_FILE = ".run_batch.lock"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
-MAX_ITEMS_PER_RUN = 10
 KST = timezone(timedelta(hours=9))
 DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
@@ -210,17 +209,11 @@ def extract_post_and_reply_context(entry, target_username: str):
 def translate_to_korean(text: str) -> str:
     if not text:
         return ""
-    hangul_count = len(re.findall(r"[가-힣]", text))
-    alpha_count = len(re.findall(r"[A-Za-z]", text))
-    if hangul_count > 0 and alpha_count == 0:
-        return ""
     try:
-        time.sleep(0.3)
         return GoogleTranslator(source="auto", target="ko").translate(text)
     except Exception as e:
         print(f"[번역 오류] {e}")
-        time.sleep(1.0)
-        return ""
+        return "(번역 실패)"
 
 
 def split_text_chunks(text: str, max_len: int = MAX_THREAD_LENGTH) -> list:
@@ -250,75 +243,46 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     if reply_to_id:
         payload["reply_to_id"] = reply_to_id
 
-    used_media = False
     if image_urls and len(image_urls) == 1:
         payload["media_type"] = "IMAGE"
         payload["image_url"] = image_urls[0]
-        used_media = True
     elif image_urls and len(image_urls) > 1:
         children_ids = []
         for img_url in image_urls[:10]:
-            try:
-                item_res = requests.post(
-                    url_create,
-                    data={
-                        "media_type": "IMAGE",
-                        "image_url": img_url,
-                        "is_carousel_item": "true",
-                        "access_token": token,
-                    },
-                    timeout=15,
-                ).json()
-                if "id" in item_res:
-                    children_ids.append(item_res["id"])
-            except Exception as e:
-                print(f"[캐러셀 아이템 실패] {img_url} -> {e}")
-        if len(children_ids) >= 2:
+            item_res = requests.post(
+                url_create,
+                data={
+                    "media_type": "IMAGE",
+                    "image_url": img_url,
+                    "is_carousel_item": "true",
+                    "access_token": token,
+                },
+                timeout=20,
+            ).json()
+            if "id" in item_res:
+                children_ids.append(item_res["id"])
+        if children_ids:
             payload["media_type"] = "CAROUSEL"
             payload["children"] = ",".join(children_ids)
-            used_media = True
-        elif len(children_ids) == 1:
-            payload["media_type"] = "IMAGE"
-            payload["image_url"] = image_urls[0]
-            used_media = True
         else:
             payload["media_type"] = "TEXT"
     else:
         payload["media_type"] = "TEXT"
 
-    try:
-        res = requests.post(url_create, data=payload, timeout=15).json()
-    except Exception as e:
-        print(f"[컨테이너 요청 실패] {e}")
-        return None
-
+    res = requests.post(url_create, data=payload, timeout=20).json()
     creation_id = res.get("id")
     if not creation_id:
-        if used_media and payload.get("media_type") != "TEXT":
-            print(f"[미디어 컨테이너 실패 -> 텍스트 폴백] {res}")
-            fallback_payload = {"text": text, "media_type": "TEXT", "access_token": token}
-            if reply_to_id:
-                fallback_payload["reply_to_id"] = reply_to_id
-            res = requests.post(url_create, data=fallback_payload, timeout=15).json()
-            creation_id = res.get("id")
-            used_media = False
-        if not creation_id:
-            print(f"[컨테이너 생성 실패] {res}")
-            return None
-
-    if used_media:
-        time.sleep(2)
-
-    try:
-        pub_res = requests.post(
-            url_publish,
-            data={"creation_id": creation_id, "access_token": token},
-            timeout=15,
-        ).json()
-    except Exception as e:
-        print(f"[발행 요청 실패] {e}")
+        print(f"[컨테이너 생성 실패] {res}")
         return None
 
+    if image_urls:
+        time.sleep(5)
+
+    pub_res = requests.post(
+        url_publish,
+        data={"creation_id": creation_id, "access_token": token},
+        timeout=20,
+    ).json()
     return pub_res.get("id")
 
 
@@ -331,25 +295,36 @@ def resolve_feed_url(username: str) -> str:
 
 
 def fetch_entries(feed_url: str):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-    }
-    try:
-        resp = requests.get(feed_url, headers=headers, timeout=12)
-        if resp.status_code != 200 or not resp.text.strip():
-            print(f"[피드 응답 비정상] {feed_url} -> HTTP {resp.status_code}")
-            return []
-        parsed = feedparser.parse(resp.text)
-        entries = getattr(parsed, "entries", None) or []
-        print(f"[피드 수신 성공] {feed_url} ({len(entries)}건)")
-        return entries
-    except Exception as e:
-        print(f"[피드 조회 실패] {feed_url} -> {e}")
-        return []
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    ]
+    for url in [feed_url]:
+        for ua in user_agents:
+            try:
+                resp = requests.get(
+                    url,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+                    },
+                    timeout=15,
+                )
+                if resp.status_code != 200 or not resp.text.strip():
+                    print(f"[피드 응답 비정상] {url} -> HTTP {resp.status_code}")
+                    continue
+                parsed = feedparser.parse(resp.text)
+                entries = getattr(parsed, "entries", None) or []
+                if entries:
+                    print(f"[피드 수신 성공] {url} ({len(entries)}건)")
+                    return entries
+                print(f"[피드 파싱 0건] {url} -> 앞부분: {resp.text[:160]!r}")
+            except Exception as e:
+                print(f"[피드 조회 실패] {url} -> {e}")
+    return []
 
 
-def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True, max_items: int = MAX_ITEMS_PER_RUN):
+def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True):
     lock = BatchExecutionLock()
     if not lock.acquire():
         return
@@ -360,6 +335,7 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
 
         if not state.get("initialized_at"):
             state["initialized_at"] = now_kst.isoformat()
+        base_start_dt = datetime.fromisoformat(state["initialized_at"])
         processed_ids = state.get("processed_ids", [])
         processed_set = set(processed_ids)
 
@@ -369,22 +345,22 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
             save_state(state)
             return
 
-        processed_in_run = 0
         for entry in reversed(entries):
-            if processed_in_run >= max_items:
-                break
-
             entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
             if not entry_id or entry_id in processed_set:
                 continue
 
             post_dt_kst = parse_entry_datetime_kst(entry)
+            is_historical = post_dt_kst < base_start_dt
+            if is_historical and not backfill_historical:
+                continue
+
             author_handle = extract_author_handle(entry, account_mgr.source_username)
             orig_text, images = extract_post_and_reply_context(entry, account_mgr.source_username)
             ko_text = translate_to_korean(orig_text)
 
             header_lines = [f"작성자: @{author_handle}"]
-            if backfill_historical:
+            if is_historical:
                 header_lines.append(f"원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}")
 
             sections = [f"[{' | '.join(header_lines)}]"]
@@ -410,7 +386,7 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
                 )
                 if posted_id:
                     parent_id = posted_id
-                    time.sleep(1)
+                    time.sleep(2)
                 else:
                     all_ok = False
                     break
@@ -420,7 +396,6 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
                 processed_set.add(entry_id)
                 state["processed_ids"] = processed_ids
                 save_state(state)
-                processed_in_run += 1
     finally:
         lock.release()
 
@@ -433,5 +408,4 @@ if __name__ == "__main__":
         include_replies=True,
     )
     target_feed_url = resolve_feed_url(mgr.source_username)
-    backfill_flag = os.getenv("BACKFILL_HISTORICAL", "true").strip().lower() in {"1", "true", "yes"}
-    run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=backfill_flag, max_items=MAX_ITEMS_PER_RUN)
+    run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=True)
