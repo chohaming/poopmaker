@@ -12,7 +12,6 @@ STATE_FILE = "processed_posts.json"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
 KST = timezone(timedelta(hours=9))
-DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
 
 class AccountManager:
@@ -183,34 +182,59 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     return pub_res.get("id")
 
 
-def resolve_feed_url(username: str) -> str:
+def collect_feed_urls(username: str) -> list:
     clean_user = username.lstrip("@")
+    candidates = []
+
     env_url = os.getenv("FEED_URL", "").strip()
     if env_url:
-        return env_url.replace("{username}", clean_user)
-    return DEFAULT_FEED_TEMPLATE.format(username=clean_user)
+        candidates.append(env_url.replace("{username}", clean_user))
+
+    candidates.extend([
+        f"https://fxtwitter.com/{clean_user}/feed.xml",
+        f"https://fxtwitter.com/{clean_user}/feed.atom.xml",
+        f"https://fixupx.com/{clean_user}/feed.xml",
+        f"https://fixupx.com/{clean_user}/feed.atom.xml",
+    ])
+
+    deduped = []
+    for u in candidates:
+        if u not in deduped:
+            deduped.append(u)
+    return deduped
 
 
-def fetch_entries(feed_url: str):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-    }
-    try:
-        resp = requests.get(feed_url, headers=headers, timeout=15)
-        if resp.status_code != 200 or not resp.text.strip():
-            print(f"[피드 응답 비정상] {feed_url} -> HTTP {resp.status_code}")
-            return []
-        parsed = feedparser.parse(resp.text)
-        entries = getattr(parsed, "entries", None) or []
-        print(f"[피드 수신 성공] {feed_url} ({len(entries)}건)")
-        return entries
-    except Exception as e:
-        print(f"[피드 조회 실패] {feed_url} -> {e}")
-        return []
+def fetch_entries(feed_urls: list):
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    ]
+    for url in feed_urls:
+        for ua in user_agents:
+            try:
+                resp = requests.get(
+                    url,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+                    },
+                    timeout=15,
+                )
+                if resp.status_code != 200 or not resp.text.strip():
+                    print(f"[피드 응답 비정상] {url} -> HTTP {resp.status_code}")
+                    continue
+                parsed = feedparser.parse(resp.text)
+                entries = getattr(parsed, "entries", None) or []
+                if entries:
+                    print(f"[피드 수신 성공] {url} ({len(entries)}건)")
+                    return entries
+                print(f"[피드 파싱 0건] {url} -> 앞부분: {resp.text[:160]!r}")
+            except Exception as e:
+                print(f"[피드 조회 실패] {url} -> {e}")
+    return []
 
 
-def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True):
+def run_batch(account_mgr: AccountManager, feed_urls: list, backfill_historical: bool = True):
     state = load_state()
     now_kst = datetime.now(KST)
 
@@ -219,7 +243,7 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
     base_start_dt = datetime.fromisoformat(state["initialized_at"])
     processed_ids = state.get("processed_ids", [])
 
-    entries = fetch_entries(feed_url)
+    entries = fetch_entries(feed_urls)
     if not entries:
         print("피드 항목 없음")
         save_state(state)
@@ -281,5 +305,5 @@ if __name__ == "__main__":
         threads_access_token=os.environ["THREADS_ACCESS_TOKEN"],
         include_replies=True,
     )
-    target_feed_url = resolve_feed_url(mgr.source_username)
-    run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=True)
+    urls = collect_feed_urls(mgr.source_username)
+    run_batch(account_mgr=mgr, feed_urls=urls, backfill_historical=True)
