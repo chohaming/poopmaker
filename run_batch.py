@@ -182,7 +182,34 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     return pub_res.get("id")
 
 
-def run_batch(account_mgr: AccountManager, rss_base_url: str, backfill_historical: bool = True):
+def fetch_entries_from_sources(rss_base_urls: list, username: str, include_replies: bool = True):
+    clean_user = username.lstrip("@")
+    for base_url in rss_base_urls:
+        root = base_url.rstrip("/")
+        candidates = (
+            [f"{root}/{clean_user}/includeReplies=1", f"{root}/{clean_user}/true", f"{root}/{clean_user}"]
+            if include_replies
+            else [f"{root}/{clean_user}/false", f"{root}/{clean_user}"]
+        )
+        for url in candidates:
+            try:
+                resp = requests.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; Feedbot/1.0)"},
+                    timeout=15,
+                )
+                if resp.status_code != 200 or not resp.text.strip():
+                    continue
+                parsed = feedparser.parse(resp.text)
+                if getattr(parsed, "entries", None):
+                    print(f"[피드 수신 성공] {url} ({len(parsed.entries)}건)")
+                    return parsed.entries
+            except Exception as e:
+                print(f"[피드 조회 실패] {url} -> {e}")
+    return []
+
+
+def run_batch(account_mgr: AccountManager, rss_base_urls: list, backfill_historical: bool = True):
     state = load_state()
     now_kst = datetime.now(KST)
 
@@ -191,17 +218,17 @@ def run_batch(account_mgr: AccountManager, rss_base_url: str, backfill_historica
     base_start_dt = datetime.fromisoformat(state["initialized_at"])
     processed_ids = state.get("processed_ids", [])
 
-    feed_url = f"{rss_base_url.rstrip('/')}/{account_mgr.source_username}"
-    if account_mgr.include_replies:
-        feed_url += "/includeReplies=1"
-
-    feed = feedparser.parse(feed_url)
-    if not feed.entries:
+    entries = fetch_entries_from_sources(
+        rss_base_urls=rss_base_urls,
+        username=account_mgr.source_username,
+        include_replies=account_mgr.include_replies,
+    )
+    if not entries:
         print("피드 항목 없음")
         save_state(state)
         return
 
-    for entry in reversed(feed.entries):
+    for entry in reversed(entries):
         entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
         if not entry_id or entry_id in processed_ids:
             continue
@@ -252,13 +279,24 @@ def run_batch(account_mgr: AccountManager, rss_base_url: str, backfill_historica
 
 if __name__ == "__main__":
     mgr = AccountManager(
-        source_username=os.getenv("SOURCE_USERNAME", "elonmusk"),
+        source_username=os.getenv("SOURCE_USERNAME", "Jaemyung_Lee"),
         threads_user_id=os.environ["THREADS_USER_ID"],
         threads_access_token=os.environ["THREADS_ACCESS_TOKEN"],
         include_replies=True,
     )
+    env_urls = os.getenv("RSS_BASE_URLS", "").strip()
+    if env_urls:
+        base_urls = [u.strip() for u in env_urls.split(",") if u.strip()]
+    else:
+        single_url = os.getenv("RSS_BASE_URL", "https://rsshub.app/twitter/user").strip()
+        base_urls = [
+            single_url,
+            "https://rsshub.rssforever.com/twitter/user",
+            "https://rsshub.pseudoyu.com/twitter/user",
+            "https://rsshub.moeyu.cn/twitter/user",
+        ]
     run_batch(
         account_mgr=mgr,
-        rss_base_url=os.getenv("RSS_BASE_URL", "https://rsshub.app/twitter/user"),
+        rss_base_urls=base_urls,
         backfill_historical=True,
     )
