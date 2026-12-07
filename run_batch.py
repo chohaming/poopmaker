@@ -14,7 +14,7 @@ STATE_FILE = "processed_posts.json"
 LOCK_FILE = ".run_batch.lock"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
-MAX_ITEMS_PER_RUN = 5
+MAX_ITEMS_PER_RUN = 10
 KST = timezone(timedelta(hours=9))
 DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
@@ -215,11 +215,11 @@ def translate_to_korean(text: str) -> str:
     if hangul_count > 0 and alpha_count == 0:
         return ""
     try:
-        time.sleep(0.5)
+        time.sleep(0.3)
         return GoogleTranslator(source="auto", target="ko").translate(text)
     except Exception as e:
         print(f"[번역 오류] {e}")
-        time.sleep(1.5)
+        time.sleep(1.0)
         return ""
 
 
@@ -349,7 +349,7 @@ def fetch_entries(feed_url: str):
         return []
 
 
-def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = False, max_items: int = MAX_ITEMS_PER_RUN):
+def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True, max_items: int = MAX_ITEMS_PER_RUN):
     lock = BatchExecutionLock()
     if not lock.acquire():
         return
@@ -360,7 +360,6 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
 
         if not state.get("initialized_at"):
             state["initialized_at"] = now_kst.isoformat()
-        base_start_dt = datetime.fromisoformat(state["initialized_at"])
         processed_ids = state.get("processed_ids", [])
         processed_set = set(processed_ids)
 
@@ -380,19 +379,15 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
                 continue
 
             post_dt_kst = parse_entry_datetime_kst(entry)
-            is_historical = post_dt_kst < base_start_dt
-            if is_historical and not backfill_historical:
-                continue
-
             author_handle = extract_author_handle(entry, account_mgr.source_username)
             orig_text, images = extract_post_and_reply_context(entry, account_mgr.source_username)
             ko_text = translate_to_korean(orig_text)
 
             header_lines = [f"작성자: @{author_handle}"]
-            if is_historical:
+            if backfill_historical:
                 header_lines.append(f"원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}")
 
-            sections = [f"[{ ' | '.join(header_lines) }]"]
+            sections = [f"[{' | '.join(header_lines)}]"]
             if orig_text:
                 sections.append(orig_text)
             if ko_text:
@@ -438,5 +433,5 @@ if __name__ == "__main__":
         include_replies=True,
     )
     target_feed_url = resolve_feed_url(mgr.source_username)
-    backfill_flag = os.getenv("BACKFILL_HISTORICAL", "false").strip().lower() in {"1", "true", "yes"}
+    backfill_flag = os.getenv("BACKFILL_HISTORICAL", "true").strip().lower() in {"1", "true", "yes"}
     run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=backfill_flag, max_items=MAX_ITEMS_PER_RUN)
