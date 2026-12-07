@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -101,23 +102,60 @@ def parse_entry_datetime_kst(entry) -> datetime:
     return datetime.now(KST)
 
 
+def normalize_handle(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if "x.com/" in val or "twitter.com/" in val:
+        val = val.rstrip("/").split("/")[-1]
+    return val.lstrip("@").strip()
+
+
 def extract_author_handle(entry, fallback_username: str) -> str:
-    clean_fallback = fallback_username.lstrip("@")
+    clean_fallback = normalize_handle(fallback_username)
     author = getattr(entry, "author", None) or getattr(entry, "dc_creator", None) or ""
     if isinstance(author, dict):
         author = author.get("name") or author.get("href") or ""
-    author = str(author).strip()
-    if author:
-        if "x.com/" in author or "twitter.com/" in author:
-            handle = author.rstrip("/").split("/")[-1].lstrip("@")
-            if handle:
-                return handle
-        return author.lstrip("@")
-    return clean_fallback
+    handle = normalize_handle(str(author))
+    return handle or clean_fallback
+
+
+def extract_parent_author_handle(bq_soup, title: str, reply_text: str, target_handle: str) -> str:
+    target_lower = target_handle.lower()
+
+    for a_tag in bq_soup.find_all("a"):
+        href = a_tag.get("href") or ""
+        m_url = re.search(r"(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,15})(?:/status/\d+|/?$)", href)
+        if m_url:
+            cand = m_url.group(1)
+            if cand.lower() not in {"home", "explore", "notifications", "messages", "i", "search", "settings", target_lower}:
+                return cand
+        txt_handle = normalize_handle(a_tag.get_text(" ", strip=True))
+        if txt_handle and txt_handle.lower() != target_lower and re.fullmatch(r"[A-Za-z0-9_]{1,15}", txt_handle):
+            return txt_handle
+
+    bq_plain = bq_soup.get_text(" ", strip=True)
+    for m in re.finditer(r"@([A-Za-z0-9_]{1,15})", bq_plain):
+        cand = m.group(1)
+        if cand.lower() != target_lower:
+            return cand
+
+    for m in re.finditer(r"@([A-Za-z0-9_]{1,15})", reply_text):
+        cand = m.group(1)
+        if cand.lower() != target_lower:
+            return cand
+
+    for m in re.finditer(r"@([A-Za-z0-9_]{1,15})", title):
+        cand = m.group(1)
+        if cand.lower() != target_lower:
+            return cand
+
+    return ""
 
 
 def extract_post_and_reply_context(entry, target_username: str):
-    """타겟 계정 본문 및 대댓글(원글 인용 블록 포함) 추출"""
+    """타겟 계정 본문 및 대댓글(원글 작성자 및 원글 인용 블록 포함) 추출"""
+    target_handle = normalize_handle(target_username)
     title = (getattr(entry, "title", "") or "").strip()
     summary_html = getattr(entry, "summary", "") or getattr(entry, "description", "") or ""
     soup = BeautifulSoup(summary_html, "html.parser")
@@ -131,28 +169,37 @@ def extract_post_and_reply_context(entry, target_username: str):
     for br in soup.find_all("br"):
         br.replace_with("\n")
 
-    parent_texts = []
+    parent_blocks = []
     for bq in soup.find_all("blockquote"):
+        parent_author = extract_parent_author_handle(bq, title, soup.get_text("\n"), target_handle)
         bq_text = bq.get_text("\n").strip()
         if bq_text:
-            parent_texts.append(bq_text)
+            parent_blocks.append((parent_author, bq_text))
         bq.decompose()
 
     reply_or_main_text = soup.get_text("\n").strip() or title
     is_reply_by_target = (
         title.startswith("Re:")
         or reply_or_main_text.startswith("@")
-        or len(parent_texts) > 0
+        or len(parent_blocks) > 0
     )
 
-    if is_reply_by_target and parent_texts:
-        parent_block = "\n".join(parent_texts)
+    if is_reply_by_target and parent_blocks:
+        formatted_parents = []
+        for p_author, p_text in parent_blocks:
+            label = f"[원본 글 (@{p_author})]" if p_author else "[원본 글]"
+            formatted_parents.append(f"{label}\n{p_text}")
+        parent_section = "\n\n".join(formatted_parents)
         combined_orig = (
-            f"[원본 글]\n{parent_block}\n\n"
-            f"[@{target_username} 답글]\n{reply_or_main_text}"
+            f"{parent_section}\n\n"
+            f"[@{target_handle} 답글]\n{reply_or_main_text}"
         )
     elif is_reply_by_target:
-        combined_orig = f"[@{target_username} 답글]\n{reply_or_main_text}"
+        p_author = extract_parent_author_handle(BeautifulSoup("", "html.parser"), title, reply_or_main_text, target_handle)
+        if p_author:
+            combined_orig = f"[원본 글 작성자: @{p_author}]\n[@{target_handle} 답글]\n{reply_or_main_text}"
+        else:
+            combined_orig = f"[@{target_handle} 답글]\n{reply_or_main_text}"
     else:
         combined_orig = reply_or_main_text
 
@@ -240,7 +287,7 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
 
 
 def resolve_feed_url(username: str) -> str:
-    clean_user = username.lstrip("@")
+    clean_user = normalize_handle(username)
     env_url = os.getenv("FEED_URL", "").strip()
     if env_url:
         return env_url.replace("{username}", clean_user)
