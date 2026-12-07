@@ -1,8 +1,10 @@
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin
 import feedparser
 import requests
 from bs4 import BeautifulSoup
@@ -12,6 +14,20 @@ STATE_FILE = "processed_posts.json"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
 KST = timezone(timedelta(hours=9))
+
+DEFAULT_RSS_BASES = [
+    "https://rsshub.app/twitter/user",
+    "https://rsshub.app/x/user",
+    "https://rsshub.rssforever.com/twitter/user",
+    "https://rsshub.rssforever.com/x/user",
+]
+
+DEFAULT_NITTER_BASES = [
+    "https://nitter.net",
+    "https://nitter.poast.org",
+    "https://nitter.privacydev.net",
+    "https://xcancel.com",
+]
 
 
 class AccountManager:
@@ -182,8 +198,12 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     return pub_res.get("id")
 
 
-def fetch_entries_from_sources(rss_base_urls: list, username: str, include_replies: bool = True):
+def fetch_from_rss_sources(rss_base_urls: list, username: str, include_replies: bool = True):
     clean_user = username.lstrip("@")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    }
     for base_url in rss_base_urls:
         root = base_url.rstrip("/")
         candidates = (
@@ -193,23 +213,93 @@ def fetch_entries_from_sources(rss_base_urls: list, username: str, include_repli
         )
         for url in candidates:
             try:
-                resp = requests.get(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (compatible; Feedbot/1.0)"},
-                    timeout=15,
-                )
+                resp = requests.get(url, headers=headers, timeout=15)
                 if resp.status_code != 200 or not resp.text.strip():
                     continue
                 parsed = feedparser.parse(resp.text)
                 if getattr(parsed, "entries", None):
-                    print(f"[피드 수신 성공] {url} ({len(parsed.entries)}건)")
+                    print(f"[RSS 수신 성공] {url} ({len(parsed.entries)}건)")
                     return parsed.entries
             except Exception as e:
-                print(f"[피드 조회 실패] {url} -> {e}")
+                print(f"[RSS 조회 실패] {url} -> {e}")
     return []
 
 
-def run_batch(account_mgr: AccountManager, rss_base_urls: list, backfill_historical: bool = True):
+def fetch_from_nitter_sources(nitter_base_urls: list, username: str, include_replies: bool = True):
+    clean_user = username.lstrip("@")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    for base_url in nitter_base_urls:
+        root = base_url.rstrip("/")
+        page_urls = [f"{root}/{clean_user}/with_replies"] if include_replies else [f"{root}/{clean_user}"]
+        page_urls.append(f"{root}/{clean_user}/rss")
+
+        for url in page_urls:
+            try:
+                resp = requests.get(url, headers=headers, timeout=15)
+                if resp.status_code != 200 or not resp.text.strip():
+                    continue
+
+                if url.endswith("/rss"):
+                    parsed = feedparser.parse(resp.text)
+                    if getattr(parsed, "entries", None):
+                        print(f"[Nitter RSS 수신 성공] {url} ({len(parsed.entries)}건)")
+                        return parsed.entries
+                    continue
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                items = soup.select(".timeline-item")
+                entries = []
+                for item in items:
+                    if item.select_one(".retweet-header"):
+                        continue
+
+                    link_el = item.select_one(".tweet-link")
+                    href = link_el.get("href", "") if link_el else ""
+                    full_link = urljoin(root, href) if href else ""
+                    m = re.search(r"/status/(\d+)", full_link)
+                    entry_id = m.group(1) if m else full_link
+                    if not entry_id:
+                        continue
+
+                    content_el = item.select_one(".tweet-content")
+                    body_html = str(content_el) if content_el else ""
+
+                    quote_el = item.select_one(".quote")
+                    if quote_el:
+                        q_text = quote_el.get_text(" ", strip=True)
+                        if q_text:
+                            body_html += f"<blockquote>{q_text}</blockquote>"
+
+                    for img in item.select(".attachments img, .still-image img"):
+                        src = img.get("src") or img.get("data-src")
+                        if src:
+                            body_html += f'<img src="{urljoin(root, src)}" />'
+
+                    date_el = item.select_one(".tweet-date a")
+                    title_attr = date_el.get("title", "") if date_el else ""
+
+                    entries.append(
+                        {
+                            "id": entry_id,
+                            "link": full_link,
+                            "title": "",
+                            "summary": body_html,
+                            "published": title_attr,
+                        }
+                    )
+
+                if entries:
+                    print(f"[Nitter 웹 수신 성공] {url} ({len(entries)}건)")
+                    return entries
+            except Exception as e:
+                print(f"[Nitter 조회 실패] {url} -> {e}")
+    return []
+
+
+def run_batch(account_mgr: AccountManager, rss_base_urls: list, nitter_base_urls: list, backfill_historical: bool = True):
     state = load_state()
     now_kst = datetime.now(KST)
 
@@ -218,18 +308,28 @@ def run_batch(account_mgr: AccountManager, rss_base_urls: list, backfill_histori
     base_start_dt = datetime.fromisoformat(state["initialized_at"])
     processed_ids = state.get("processed_ids", [])
 
-    entries = fetch_entries_from_sources(
+    entries = fetch_from_rss_sources(
         rss_base_urls=rss_base_urls,
         username=account_mgr.source_username,
         include_replies=account_mgr.include_replies,
     )
+    if not entries:
+        entries = fetch_from_nitter_sources(
+            nitter_base_urls=nitter_base_urls,
+            username=account_mgr.source_username,
+            include_replies=account_mgr.include_replies,
+        )
+
     if not entries:
         print("피드 항목 없음")
         save_state(state)
         return
 
     for entry in reversed(entries):
-        entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
+        if isinstance(entry, dict):
+            entry_id = entry.get("id") or entry.get("link")
+        else:
+            entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
         if not entry_id or entry_id in processed_ids:
             continue
 
@@ -284,19 +384,20 @@ if __name__ == "__main__":
         threads_access_token=os.environ["THREADS_ACCESS_TOKEN"],
         include_replies=True,
     )
-    env_urls = os.getenv("RSS_BASE_URLS", "").strip()
-    if env_urls:
-        base_urls = [u.strip() for u in env_urls.split(",") if u.strip()]
+
+    env_rss = os.getenv("RSS_BASE_URLS", "").strip()
+    if env_rss:
+        rss_urls = [u.strip() for u in env_rss.split(",") if u.strip()]
     else:
-        single_url = os.getenv("RSS_BASE_URL", "https://rsshub.app/twitter/user").strip()
-        base_urls = [
-            single_url,
-            "https://rsshub.rssforever.com/twitter/user",
-            "https://rsshub.pseudoyu.com/twitter/user",
-            "https://rsshub.moeyu.cn/twitter/user",
-        ]
+        single_url = os.getenv("RSS_BASE_URL", "").strip()
+        rss_urls = ([single_url] if single_url else []) + DEFAULT_RSS_BASES
+
+    env_nitter = os.getenv("NITTER_BASE_URLS", "").strip()
+    nitter_urls = [u.strip() for u in env_nitter.split(",") if u.strip()] or DEFAULT_NITTER_BASES
+
     run_batch(
         account_mgr=mgr,
-        rss_base_urls=base_urls,
+        rss_base_urls=rss_urls,
+        nitter_base_urls=nitter_urls,
         backfill_historical=True,
     )
