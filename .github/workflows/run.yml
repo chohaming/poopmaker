@@ -1,9 +1,13 @@
-name: X to Threads 1-Min Bot
+name: X to Threads Bot
 
 on:
   schedule:
-    - cron: "* * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: x-to-threads-bot
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -30,6 +34,7 @@ jobs:
           SOURCE_USERNAME: ${{ secrets.SOURCE_USERNAME }}
           THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          FEED_URL: ${{ secrets.FEED_URL }}
         run: python run_batch.py
 
       - name: Commit updated state
@@ -37,4 +42,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add processed_posts.json
-          git diff --staged --quiet || (git commit -m "Update processed_posts.json" && git push)
+          git diff --staged --quiet || (git commit -m "Update processed_posts.json" && git pull --rebase origin main && git push)
