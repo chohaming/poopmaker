@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import time
@@ -9,9 +10,11 @@ from bs4 import BeautifulSoup
 from deep_translator import GoogleTranslator
 
 STATE_FILE = "processed_posts.json"
+LOCK_FILE = ".run_batch.lock"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
 KST = timezone(timedelta(hours=9))
+DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
 
 class AccountManager:
@@ -32,15 +35,54 @@ class AccountManager:
         self.threads_access_token = threads_access_token
 
 
+class BatchExecutionLock:
+    """중복 실행 및 배치 밀림 방지를 위한 파일 락"""
+
+    def __init__(self, lock_path: str = LOCK_FILE):
+        self.lock_path = lock_path
+        self.fp = None
+
+    def acquire(self) -> bool:
+        self.fp = open(self.lock_path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.fp.write(f"pid={os.getpid()} started_at={datetime.now(KST).isoformat()}\n")
+            self.fp.flush()
+            return True
+        except BlockingIOError:
+            print("[실행 스킵] 이전 배치가 아직 실행 중입니다.")
+            self.fp.close()
+            self.fp = None
+            return False
+
+    def release(self):
+        if self.fp:
+            try:
+                fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fp.close()
+                self.fp = None
+
+
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("initialized_at", None)
+                data.setdefault("processed_ids", [])
+                return data
     return {"initialized_at": None, "processed_ids": []}
 
 
 def save_state(state: dict):
-    state["processed_ids"] = state["processed_ids"][-1000:]
+    seen = set()
+    deduped = []
+    for pid in state.get("processed_ids", []):
+        if pid and pid not in seen:
+            seen.add(pid)
+            deduped.append(pid)
+    state["processed_ids"] = deduped[-1000:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
@@ -57,6 +99,21 @@ def parse_entry_datetime_kst(entry) -> datetime:
     if getattr(entry, "published_parsed", None):
         return datetime(*entry.published_parsed[:6], tzinfo=timezone.utc).astimezone(KST)
     return datetime.now(KST)
+
+
+def extract_author_handle(entry, fallback_username: str) -> str:
+    clean_fallback = fallback_username.lstrip("@")
+    author = getattr(entry, "author", None) or getattr(entry, "dc_creator", None) or ""
+    if isinstance(author, dict):
+        author = author.get("name") or author.get("href") or ""
+    author = str(author).strip()
+    if author:
+        if "x.com/" in author or "twitter.com/" in author:
+            handle = author.rstrip("/").split("/")[-1].lstrip("@")
+            if handle:
+                return handle
+        return author.lstrip("@")
+    return clean_fallback
 
 
 def extract_post_and_reply_context(entry, target_username: str):
@@ -182,34 +239,20 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     return pub_res.get("id")
 
 
-def collect_feed_urls(username: str) -> list:
+def resolve_feed_url(username: str) -> str:
     clean_user = username.lstrip("@")
-    candidates = []
-
     env_url = os.getenv("FEED_URL", "").strip()
     if env_url:
-        candidates.append(env_url.replace("{username}", clean_user))
-
-    candidates.extend([
-        f"https://fxtwitter.com/{clean_user}/feed.xml",
-        f"https://fxtwitter.com/{clean_user}/feed.atom.xml",
-        f"https://fixupx.com/{clean_user}/feed.xml",
-        f"https://fixupx.com/{clean_user}/feed.atom.xml",
-    ])
-
-    deduped = []
-    for u in candidates:
-        if u not in deduped:
-            deduped.append(u)
-    return deduped
+        return env_url.replace("{username}", clean_user)
+    return DEFAULT_FEED_TEMPLATE.format(username=clean_user)
 
 
-def fetch_entries(feed_urls: list):
+def fetch_entries(feed_url: str):
     user_agents = [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
     ]
-    for url in feed_urls:
+    for url in [feed_url]:
         for ua in user_agents:
             try:
                 resp = requests.get(
@@ -234,68 +277,80 @@ def fetch_entries(feed_urls: list):
     return []
 
 
-def run_batch(account_mgr: AccountManager, feed_urls: list, backfill_historical: bool = True):
-    state = load_state()
-    now_kst = datetime.now(KST)
-
-    if not state.get("initialized_at"):
-        state["initialized_at"] = now_kst.isoformat()
-    base_start_dt = datetime.fromisoformat(state["initialized_at"])
-    processed_ids = state.get("processed_ids", [])
-
-    entries = fetch_entries(feed_urls)
-    if not entries:
-        print("피드 항목 없음")
-        save_state(state)
+def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True):
+    lock = BatchExecutionLock()
+    if not lock.acquire():
         return
 
-    for entry in reversed(entries):
-        entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
-        if not entry_id or entry_id in processed_ids:
-            continue
+    try:
+        state = load_state()
+        now_kst = datetime.now(KST)
 
-        post_dt_kst = parse_entry_datetime_kst(entry)
-        is_historical = post_dt_kst < base_start_dt
-        if is_historical and not backfill_historical:
-            continue
+        if not state.get("initialized_at"):
+            state["initialized_at"] = now_kst.isoformat()
+        base_start_dt = datetime.fromisoformat(state["initialized_at"])
+        processed_ids = state.get("processed_ids", [])
+        processed_set = set(processed_ids)
 
-        orig_text, images = extract_post_and_reply_context(entry, account_mgr.source_username)
-        ko_text = translate_to_korean(orig_text)
-
-        sections = []
-        if is_historical:
-            sections.append(f"[원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}]")
-        if orig_text:
-            sections.append(orig_text)
-        if ko_text:
-            sections.append(f"---\n{ko_text}")
-
-        full_body = "\n\n".join(sections).strip()
-        chunks = split_text_chunks(full_body)
-        if not chunks and images:
-            chunks = [f"[원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}]" if is_historical else ""]
-
-        parent_id = None
-        all_ok = True
-        for idx, chunk in enumerate(chunks):
-            posted_id = post_to_threads(
-                user_id=account_mgr.threads_user_id,
-                token=account_mgr.threads_access_token,
-                text=chunk,
-                image_urls=images if idx == 0 else None,
-                reply_to_id=parent_id,
-            )
-            if posted_id:
-                parent_id = posted_id
-                time.sleep(2)
-            else:
-                all_ok = False
-                break
-
-        if all_ok and parent_id:
-            processed_ids.append(entry_id)
-            state["processed_ids"] = processed_ids
+        entries = fetch_entries(feed_url)
+        if not entries:
+            print("피드 항목 없음")
             save_state(state)
+            return
+
+        for entry in reversed(entries):
+            entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
+            if not entry_id or entry_id in processed_set:
+                continue
+
+            post_dt_kst = parse_entry_datetime_kst(entry)
+            is_historical = post_dt_kst < base_start_dt
+            if is_historical and not backfill_historical:
+                continue
+
+            author_handle = extract_author_handle(entry, account_mgr.source_username)
+            orig_text, images = extract_post_and_reply_context(entry, account_mgr.source_username)
+            ko_text = translate_to_korean(orig_text)
+
+            header_lines = [f"작성자: @{author_handle}"]
+            if is_historical:
+                header_lines.append(f"원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}")
+
+            sections = [f"[{ ' | '.join(header_lines) }]"]
+            if orig_text:
+                sections.append(orig_text)
+            if ko_text:
+                sections.append(f"---\n{ko_text}")
+
+            full_body = "\n\n".join(sections).strip()
+            chunks = split_text_chunks(full_body)
+            if not chunks and images:
+                chunks = [f"[작성자: @{author_handle}]"]
+
+            parent_id = None
+            all_ok = True
+            for idx, chunk in enumerate(chunks):
+                posted_id = post_to_threads(
+                    user_id=account_mgr.threads_user_id,
+                    token=account_mgr.threads_access_token,
+                    text=chunk,
+                    image_urls=images if idx == 0 else None,
+                    reply_to_id=parent_id,
+                )
+                if posted_id:
+                    parent_id = posted_id
+                    time.sleep(2)
+                else:
+                    all_ok = False
+                    break
+
+            if all_ok and parent_id:
+                processed_ids.append(entry_id)
+                processed_set.add(entry_id)
+                state["processed_ids"] = processed_ids
+                save_state(state)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
@@ -305,5 +360,5 @@ if __name__ == "__main__":
         threads_access_token=os.environ["THREADS_ACCESS_TOKEN"],
         include_replies=True,
     )
-    urls = collect_feed_urls(mgr.source_username)
-    run_batch(account_mgr=mgr, feed_urls=urls, backfill_historical=True)
+    target_feed_url = resolve_feed_url(mgr.source_username)
+    run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=True)
