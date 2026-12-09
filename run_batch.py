@@ -1,3 +1,4 @@
+import base64
 import fcntl
 import json
 import os
@@ -6,6 +7,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import feedparser
+from nacl import encoding, public
 import requests
 from bs4 import BeautifulSoup
 from deep_translator import GoogleTranslator
@@ -13,10 +15,15 @@ from deep_translator import GoogleTranslator
 STATE_FILE = "processed_posts.json"
 LOCK_FILE = ".run_batch.lock"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
+THREADS_REFRESH_URL = "https://graph.threads.net/refresh_access_token"
+GITHUB_API_BASE = "https://api.github.com"
+
 MAX_THREAD_LENGTH = 480
 MAX_ITEMS_PER_RUN = 2
 DAILY_MAX_POSTS = 8
 POST_INTERVAL_SECONDS = 20
+TOKEN_REFRESH_INTERVAL_DAYS = 45
+
 KST = timezone(timedelta(hours=9))
 DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
@@ -76,8 +83,14 @@ def load_state() -> dict:
                 data.setdefault("initialized_at", None)
                 data.setdefault("processed_ids", [])
                 data.setdefault("daily_counts", {})
+                data.setdefault("token_refreshed_at", None)
                 return data
-    return {"initialized_at": None, "processed_ids": [], "daily_counts": {}}
+    return {
+        "initialized_at": None,
+        "processed_ids": [],
+        "daily_counts": {},
+        "token_refreshed_at": None,
+    }
 
 
 def save_state(state: dict):
@@ -96,6 +109,104 @@ def save_state(state: dict):
 
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def encrypt_github_secret(public_key_b64: str, secret_value: str) -> str:
+    public_key = public.PublicKey(public_key_b64.encode("utf-8"), encoding.Base64Encoder())
+    sealed_box = public.SealedBox(public_key)
+    encrypted = sealed_box.encrypt(secret_value.encode("utf-8"))
+    return base64.b64encode(encrypted).decode("utf-8")
+
+
+def update_github_secret(repo_full_name: str, secret_name: str, secret_value: str, gh_pat: str) -> bool:
+    if not repo_full_name or not gh_pat:
+        return False
+    headers = {
+        "Authorization": f"Bearer {gh_pat}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    key_url = f"{GITHUB_API_BASE}/repos/{repo_full_name}/actions/secrets/public-key"
+    key_resp = requests.get(key_url, headers=headers, timeout=15)
+    if key_resp.status_code != 200:
+        print(f"[GitHub 공개키 조회 실패] HTTP {key_resp.status_code}: {key_resp.text[:200]}")
+        return False
+
+    key_data = key_resp.json()
+    key_id = key_data.get("key_id")
+    key_b64 = key_data.get("key")
+    if not key_id or not key_b64:
+        print("[GitHub 공개키 응답 누락]")
+        return False
+
+    encrypted_value = encrypt_github_secret(key_b64, secret_value)
+    put_url = f"{GITHUB_API_BASE}/repos/{repo_full_name}/actions/secrets/{secret_name}"
+    put_resp = requests.put(
+        put_url,
+        headers=headers,
+        json={"encrypted_value": encrypted_value, "key_id": key_id},
+        timeout=15,
+    )
+    if put_resp.status_code in (201, 204):
+        print(f"[GitHub Secret 자동 갱신 완료] {secret_name}")
+        return True
+
+    print(f"[GitHub Secret 갱신 실패] HTTP {put_resp.status_code}: {put_resp.text[:200]}")
+    return False
+
+
+def maybe_refresh_threads_token(account_mgr: AccountManager, state: dict, now_kst: datetime) -> str:
+    current_token = account_mgr.threads_access_token
+    if not current_token:
+        return current_token
+
+    last_refreshed_str = state.get("token_refreshed_at")
+    should_refresh = False
+    if not last_refreshed_str:
+        should_refresh = True
+    else:
+        try:
+            last_dt = datetime.fromisoformat(last_refreshed_str)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=KST)
+            if (now_kst - last_dt) >= timedelta(days=TOKEN_REFRESH_INTERVAL_DAYS):
+                should_refresh = True
+        except Exception:
+            should_refresh = True
+
+    if not should_refresh:
+        return current_token
+
+    try:
+        resp = requests.get(
+            THREADS_REFRESH_URL,
+            params={
+                "grant_type": "th_refresh_token",
+                "access_token": current_token,
+            },
+            timeout=15,
+        )
+        data = resp.json()
+        new_token = data.get("access_token")
+        if resp.status_code == 200 and new_token:
+            print("[Threads 장기 토큰 갱신 성공]")
+            account_mgr.set_upload_account(account_mgr.threads_user_id, new_token)
+            state["token_refreshed_at"] = now_kst.isoformat()
+            save_state(state)
+
+            repo_name = os.getenv("GITHUB_REPOSITORY", "").strip()
+            gh_pat = os.getenv("GH_SECRET_PAT", "").strip()
+            if gh_pat and repo_name:
+                update_github_secret(repo_name, "THREADS_ACCESS_TOKEN", new_token, gh_pat)
+            else:
+                print("[안내] GH_SECRET_PAT 미설정으로 GitHub Secret 자동 덮어쓰기는 생략됨")
+            return new_token
+
+        print(f"[Threads 토큰 갱신 건너뜀/실패] {data}")
+        return current_token
+    except Exception as e:
+        print(f"[Threads 토큰 갱신 오류] {e}")
+        return current_token
 
 
 def parse_entry_datetime_kst(entry) -> datetime:
@@ -250,7 +361,17 @@ def split_text_chunks(text: str, max_len: int = MAX_THREAD_LENGTH) -> list:
     return chunks
 
 
+def is_account_blocked_error(res_json: dict) -> bool:
+    if not isinstance(res_json, dict):
+        return False
+    err = res_json.get("error") or {}
+    code = err.get("code")
+    msg = str(err.get("message") or "")
+    return code == 190 and "www.threads.com" in msg
+
+
 def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_to_id=None):
+    """반환값: (published_id_or_None, auth_blocked_bool)"""
     url_create = f"{THREADS_API_BASE}/{user_id}/threads"
     url_publish = f"{THREADS_API_BASE}/{user_id}/threads_publish"
 
@@ -277,6 +398,9 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
                     },
                     timeout=15,
                 ).json()
+                if is_account_blocked_error(item_res):
+                    print(f"[인증/계정 차단 감지] {item_res}")
+                    return None, True
                 if "id" in item_res:
                     children_ids.append(item_res["id"])
             except Exception as e:
@@ -298,7 +422,11 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
         res = requests.post(url_create, data=payload, timeout=15).json()
     except Exception as e:
         print(f"[컨테이너 요청 실패] {e}")
-        return None
+        return None, False
+
+    if is_account_blocked_error(res):
+        print(f"[인증/계정 차단 감지] {res}")
+        return None, True
 
     creation_id = res.get("id")
     if not creation_id:
@@ -308,11 +436,14 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
             if reply_to_id:
                 fallback_payload["reply_to_id"] = reply_to_id
             res = requests.post(url_create, data=fallback_payload, timeout=15).json()
+            if is_account_blocked_error(res):
+                print(f"[인증/계정 차단 감지] {res}")
+                return None, True
             creation_id = res.get("id")
             used_media = False
         if not creation_id:
             print(f"[컨테이너 생성 실패] {res}")
-            return None
+            return None, False
 
     if used_media:
         time.sleep(3)
@@ -325,9 +456,13 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
         ).json()
     except Exception as e:
         print(f"[발행 요청 실패] {e}")
-        return None
+        return None, False
 
-    return pub_res.get("id")
+    if is_account_blocked_error(pub_res):
+        print(f"[인증/계정 차단 감지] {pub_res}")
+        return None, True
+
+    return pub_res.get("id"), False
 
 
 def resolve_feed_url(username: str) -> str:
@@ -377,6 +512,8 @@ def run_batch(
             state["initialized_at"] = now_kst.isoformat()
         base_start_dt = datetime.fromisoformat(state["initialized_at"])
 
+        maybe_refresh_threads_token(account_mgr, state, now_kst)
+
         processed_ids = state.get("processed_ids", [])
         processed_set = set(processed_ids)
         daily_counts = state.get("daily_counts", {})
@@ -388,7 +525,6 @@ def run_batch(
             save_state(state)
             return
 
-        # 최초 실행 시점에 이미 존재하던 과거 글은 모두 처리 완료 목록에 등록해 신규 글만 처리
         state_dirty = False
         for entry in entries:
             entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
@@ -448,21 +584,30 @@ def run_batch(
 
             parent_id = None
             all_ok = True
+            auth_blocked = False
             for idx, chunk in enumerate(chunks):
                 if idx > 0:
                     time.sleep(5)
-                posted_id = post_to_threads(
+                posted_id, blocked = post_to_threads(
                     user_id=account_mgr.threads_user_id,
                     token=account_mgr.threads_access_token,
                     text=chunk,
                     image_urls=images if idx == 0 else None,
                     reply_to_id=parent_id,
                 )
+                if blocked:
+                    auth_blocked = True
+                    all_ok = False
+                    break
                 if posted_id:
                     parent_id = posted_id
                 else:
                     all_ok = False
                     break
+
+            if auth_blocked:
+                print("[조기 종료] Threads 계정/토큰 인증 제한이 해제된 뒤 재시도하십시오.")
+                break
 
             if all_ok and parent_id:
                 processed_ids.append(entry_id)
