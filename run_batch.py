@@ -14,6 +14,9 @@ STATE_FILE = "processed_posts.json"
 LOCK_FILE = ".run_batch.lock"
 THREADS_API_BASE = "https://graph.threads.net/v1.0"
 MAX_THREAD_LENGTH = 480
+MAX_ITEMS_PER_RUN = 2
+DAILY_MAX_POSTS = 8
+POST_INTERVAL_SECONDS = 20
 KST = timezone(timedelta(hours=9))
 DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 
@@ -21,13 +24,13 @@ DEFAULT_FEED_TEMPLATE = "https://fxtwitter.com/{username}/feed.xml"
 class AccountManager:
     """퍼오는 계정과 업로드 계정을 언제든지 함수로 변경할 수 있는 관리자"""
 
-    def __init__(self, source_username: str, threads_user_id: str, threads_access_token: str, include_replies: bool = True):
+    def __init__(self, source_username: str, threads_user_id: str, threads_access_token: str, include_replies: bool = False):
         self.source_username = source_username.lstrip("@")
         self.include_replies = include_replies
         self.threads_user_id = threads_user_id
         self.threads_access_token = threads_access_token
 
-    def set_source_account(self, x_username: str, include_replies: bool = True):
+    def set_source_account(self, x_username: str, include_replies: bool = False):
         self.source_username = x_username.lstrip("@")
         self.include_replies = include_replies
 
@@ -72,8 +75,9 @@ def load_state() -> dict:
             if isinstance(data, dict):
                 data.setdefault("initialized_at", None)
                 data.setdefault("processed_ids", [])
+                data.setdefault("daily_counts", {})
                 return data
-    return {"initialized_at": None, "processed_ids": []}
+    return {"initialized_at": None, "processed_ids": [], "daily_counts": {}}
 
 
 def save_state(state: dict):
@@ -84,6 +88,12 @@ def save_state(state: dict):
             seen.add(pid)
             deduped.append(pid)
     state["processed_ids"] = deduped[-1000:]
+
+    daily_counts = state.get("daily_counts", {})
+    if isinstance(daily_counts, dict):
+        recent_keys = sorted(daily_counts.keys())[-30:]
+        state["daily_counts"] = {k: daily_counts[k] for k in recent_keys}
+
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
@@ -203,17 +213,22 @@ def extract_post_and_reply_context(entry, target_username: str):
     else:
         combined_orig = reply_or_main_text
 
-    return combined_orig.strip(), images
+    return combined_orig.strip(), images, is_reply_by_target
 
 
 def translate_to_korean(text: str) -> str:
     if not text:
         return ""
+    hangul_count = len(re.findall(r"[가-힣]", text))
+    alpha_count = len(re.findall(r"[A-Za-z]", text))
+    if hangul_count > 0 and alpha_count == 0:
+        return ""
     try:
+        time.sleep(0.5)
         return GoogleTranslator(source="auto", target="ko").translate(text)
     except Exception as e:
         print(f"[번역 오류] {e}")
-        return "(번역 실패)"
+        return ""
 
 
 def split_text_chunks(text: str, max_len: int = MAX_THREAD_LENGTH) -> list:
@@ -243,46 +258,75 @@ def post_to_threads(user_id: str, token: str, text: str, image_urls=None, reply_
     if reply_to_id:
         payload["reply_to_id"] = reply_to_id
 
+    used_media = False
     if image_urls and len(image_urls) == 1:
         payload["media_type"] = "IMAGE"
         payload["image_url"] = image_urls[0]
+        used_media = True
     elif image_urls and len(image_urls) > 1:
         children_ids = []
         for img_url in image_urls[:10]:
-            item_res = requests.post(
-                url_create,
-                data={
-                    "media_type": "IMAGE",
-                    "image_url": img_url,
-                    "is_carousel_item": "true",
-                    "access_token": token,
-                },
-                timeout=20,
-            ).json()
-            if "id" in item_res:
-                children_ids.append(item_res["id"])
-        if children_ids:
+            try:
+                item_res = requests.post(
+                    url_create,
+                    data={
+                        "media_type": "IMAGE",
+                        "image_url": img_url,
+                        "is_carousel_item": "true",
+                        "access_token": token,
+                    },
+                    timeout=15,
+                ).json()
+                if "id" in item_res:
+                    children_ids.append(item_res["id"])
+            except Exception as e:
+                print(f"[캐러셀 아이템 실패] {img_url} -> {e}")
+        if len(children_ids) >= 2:
             payload["media_type"] = "CAROUSEL"
             payload["children"] = ",".join(children_ids)
+            used_media = True
+        elif len(children_ids) == 1:
+            payload["media_type"] = "IMAGE"
+            payload["image_url"] = image_urls[0]
+            used_media = True
         else:
             payload["media_type"] = "TEXT"
     else:
         payload["media_type"] = "TEXT"
 
-    res = requests.post(url_create, data=payload, timeout=20).json()
-    creation_id = res.get("id")
-    if not creation_id:
-        print(f"[컨테이너 생성 실패] {res}")
+    try:
+        res = requests.post(url_create, data=payload, timeout=15).json()
+    except Exception as e:
+        print(f"[컨테이너 요청 실패] {e}")
         return None
 
-    if image_urls:
-        time.sleep(5)
+    creation_id = res.get("id")
+    if not creation_id:
+        if used_media and payload.get("media_type") != "TEXT":
+            print(f"[미디어 컨테이너 실패 -> 텍스트 폴백] {res}")
+            fallback_payload = {"text": text, "media_type": "TEXT", "access_token": token}
+            if reply_to_id:
+                fallback_payload["reply_to_id"] = reply_to_id
+            res = requests.post(url_create, data=fallback_payload, timeout=15).json()
+            creation_id = res.get("id")
+            used_media = False
+        if not creation_id:
+            print(f"[컨테이너 생성 실패] {res}")
+            return None
 
-    pub_res = requests.post(
-        url_publish,
-        data={"creation_id": creation_id, "access_token": token},
-        timeout=20,
-    ).json()
+    if used_media:
+        time.sleep(3)
+
+    try:
+        pub_res = requests.post(
+            url_publish,
+            data={"creation_id": creation_id, "access_token": token},
+            timeout=15,
+        ).json()
+    except Exception as e:
+        print(f"[발행 요청 실패] {e}")
+        return None
+
     return pub_res.get("id")
 
 
@@ -295,36 +339,31 @@ def resolve_feed_url(username: str) -> str:
 
 
 def fetch_entries(feed_url: str):
-    user_agents = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-    ]
-    for url in [feed_url]:
-        for ua in user_agents:
-            try:
-                resp = requests.get(
-                    url,
-                    headers={
-                        "User-Agent": ua,
-                        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-                    },
-                    timeout=15,
-                )
-                if resp.status_code != 200 or not resp.text.strip():
-                    print(f"[피드 응답 비정상] {url} -> HTTP {resp.status_code}")
-                    continue
-                parsed = feedparser.parse(resp.text)
-                entries = getattr(parsed, "entries", None) or []
-                if entries:
-                    print(f"[피드 수신 성공] {url} ({len(entries)}건)")
-                    return entries
-                print(f"[피드 파싱 0건] {url} -> 앞부분: {resp.text[:160]!r}")
-            except Exception as e:
-                print(f"[피드 조회 실패] {url} -> {e}")
-    return []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    }
+    try:
+        resp = requests.get(feed_url, headers=headers, timeout=15)
+        if resp.status_code != 200 or not resp.text.strip():
+            print(f"[피드 응답 비정상] {feed_url} -> HTTP {resp.status_code}")
+            return []
+        parsed = feedparser.parse(resp.text)
+        entries = getattr(parsed, "entries", None) or []
+        print(f"[피드 수신 성공] {feed_url} ({len(entries)}건)")
+        return entries
+    except Exception as e:
+        print(f"[피드 조회 실패] {feed_url} -> {e}")
+        return []
 
 
-def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: bool = True):
+def run_batch(
+    account_mgr: AccountManager,
+    feed_url: str,
+    max_items: int = MAX_ITEMS_PER_RUN,
+    daily_max: int = DAILY_MAX_POSTS,
+    post_interval: int = POST_INTERVAL_SECONDS,
+):
     lock = BatchExecutionLock()
     if not lock.acquire():
         return
@@ -332,12 +371,16 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
     try:
         state = load_state()
         now_kst = datetime.now(KST)
+        today_key = now_kst.strftime("%Y-%m-%d")
 
         if not state.get("initialized_at"):
             state["initialized_at"] = now_kst.isoformat()
         base_start_dt = datetime.fromisoformat(state["initialized_at"])
+
         processed_ids = state.get("processed_ids", [])
         processed_set = set(processed_ids)
+        daily_counts = state.get("daily_counts", {})
+        today_posted = int(daily_counts.get(today_key, 0))
 
         entries = fetch_entries(feed_url)
         if not entries:
@@ -345,25 +388,51 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
             save_state(state)
             return
 
+        # 최초 실행 시점에 이미 존재하던 과거 글은 모두 처리 완료 목록에 등록해 신규 글만 처리
+        state_dirty = False
+        for entry in entries:
+            entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
+            if not entry_id or entry_id in processed_set:
+                continue
+            post_dt_kst = parse_entry_datetime_kst(entry)
+            if post_dt_kst <= base_start_dt:
+                processed_ids.append(entry_id)
+                processed_set.add(entry_id)
+                state_dirty = True
+
+        if state_dirty:
+            state["processed_ids"] = processed_ids
+            save_state(state)
+
+        if today_posted >= daily_max:
+            print(f"[일일 상한 도달] {today_key} 이미 {today_posted}/{daily_max}건 게시 완료")
+            return
+
+        processed_in_run = 0
         for entry in reversed(entries):
+            if processed_in_run >= max_items:
+                print(f"[회당 상한 도달] 이번 실행에서 {processed_in_run}/{max_items}건 게시 완료")
+                break
+            if today_posted >= daily_max:
+                print(f"[일일 상한 도달] {today_key} 누적 {today_posted}/{daily_max}건 게시 완료")
+                break
+
             entry_id = getattr(entry, "id", None) or getattr(entry, "link", None)
             if not entry_id or entry_id in processed_set:
                 continue
 
-            post_dt_kst = parse_entry_datetime_kst(entry)
-            is_historical = post_dt_kst < base_start_dt
-            if is_historical and not backfill_historical:
+            author_handle = extract_author_handle(entry, account_mgr.source_username)
+            orig_text, images, is_reply = extract_post_and_reply_context(entry, account_mgr.source_username)
+
+            if is_reply and not account_mgr.include_replies:
+                processed_ids.append(entry_id)
+                processed_set.add(entry_id)
+                state["processed_ids"] = processed_ids
+                save_state(state)
                 continue
 
-            author_handle = extract_author_handle(entry, account_mgr.source_username)
-            orig_text, images = extract_post_and_reply_context(entry, account_mgr.source_username)
             ko_text = translate_to_korean(orig_text)
-
-            header_lines = [f"작성자: @{author_handle}"]
-            if is_historical:
-                header_lines.append(f"원본 게시일: {post_dt_kst.strftime('%Y-%m-%d %H:%M KST')}")
-
-            sections = [f"[{' | '.join(header_lines)}]"]
+            sections = [f"[작성자: @{author_handle}]"]
             if orig_text:
                 sections.append(orig_text)
             if ko_text:
@@ -374,9 +443,14 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
             if not chunks and images:
                 chunks = [f"[작성자: @{author_handle}]"]
 
+            if processed_in_run > 0:
+                time.sleep(post_interval)
+
             parent_id = None
             all_ok = True
             for idx, chunk in enumerate(chunks):
+                if idx > 0:
+                    time.sleep(5)
                 posted_id = post_to_threads(
                     user_id=account_mgr.threads_user_id,
                     token=account_mgr.threads_access_token,
@@ -386,7 +460,6 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
                 )
                 if posted_id:
                     parent_id = posted_id
-                    time.sleep(2)
                 else:
                     all_ok = False
                     break
@@ -394,18 +467,29 @@ def run_batch(account_mgr: AccountManager, feed_url: str, backfill_historical: b
             if all_ok and parent_id:
                 processed_ids.append(entry_id)
                 processed_set.add(entry_id)
+                today_posted += 1
+                daily_counts[today_key] = today_posted
                 state["processed_ids"] = processed_ids
+                state["daily_counts"] = daily_counts
                 save_state(state)
+                processed_in_run += 1
     finally:
         lock.release()
 
 
 if __name__ == "__main__":
+    include_replies_flag = os.getenv("INCLUDE_REPLIES", "false").strip().lower() in {"1", "true", "yes"}
     mgr = AccountManager(
         source_username=os.getenv("SOURCE_USERNAME", "Jaemyung_Lee"),
         threads_user_id=os.environ["THREADS_USER_ID"],
         threads_access_token=os.environ["THREADS_ACCESS_TOKEN"],
-        include_replies=True,
+        include_replies=include_replies_flag,
     )
     target_feed_url = resolve_feed_url(mgr.source_username)
-    run_batch(account_mgr=mgr, feed_url=target_feed_url, backfill_historical=True)
+    run_batch(
+        account_mgr=mgr,
+        feed_url=target_feed_url,
+        max_items=MAX_ITEMS_PER_RUN,
+        daily_max=DAILY_MAX_POSTS,
+        post_interval=POST_INTERVAL_SECONDS,
+    )
