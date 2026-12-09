@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install feedparser requests beautifulsoup4 deep-translator
+          pip install feedparser requests beautifulsoup4 deep-translator pynacl
 
       - name: Run batch script
         env:
@@ -35,6 +35,7 @@ jobs:
           THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
           FEED_URL: ${{ secrets.FEED_URL }}
+          GH_SECRET_PAT: ${{ secrets.GH_SECRET_PAT }}
         run: python run_batch.py
 
       - name: Commit updated state
